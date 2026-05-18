@@ -6,7 +6,7 @@ Tüm iş mantığı modüllere taşınmıştır; bu dosya yalnızca GUI kodunu i
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
-import os, sys, json, copy, re, shutil, base64, unicodedata, hashlib, threading, queue
+import os, sys, json, copy, re, shutil, base64, unicodedata, hashlib, threading, queue, time
 from io import BytesIO
 from datetime import datetime
 try:
@@ -101,6 +101,7 @@ from import_services import (
     import_urun_ve_ikame_from_excel,
 )
 from theme import S, RoundScrollbar, _ttk_stil, _solid_entry, _save_example_excel
+from performance_metrics import PerformanceRun, format_bytes, format_duration
 from analysis_service import (
     hizli_on_analiz, blok_onizleme,
     profil_kaydet_cfg, profil_yukle, profil_test_simule,
@@ -262,6 +263,8 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         self._seri_analizi_cache = {}
         # Önizleme iptal token — arka plan thread'i bayatlayan sonuçları göndermez
         self._preview_token = 0
+        # Çalışma zamanı ölçümleri: KTD okuma, analiz ve KKL üretim performansı
+        self._perf = None
 
         # StringVar'lar
         self.v_ktd    = tk.StringVar()
@@ -568,6 +571,7 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                 status_var.set("Geçersiz dosya yolu.")
             return
         try:
+            preview_started = time.perf_counter()
             xls = pd.ExcelFile(file_path)
             sheet_names = xls.sheet_names
             tahminler = {x.get("sheet_name", ""): x for x in ktd_tum_sheetler_tara(file_path)}
@@ -613,7 +617,11 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                     target_tree.insert("", "end", values=vals)
                 self._refresh_ktd_preview_state(len(rows))
             if status_var is not None:
-                status_var.set(f"{len(sheet_names)} sheet okundu. {toplam_satir} satır ürün ve {toplam_kuyruk} kuyruk numarası tespit edildi.")
+                preview_duration = time.perf_counter() - preview_started
+                status_var.set(
+                    f"{len(sheet_names)} sheet okundu. {toplam_satir} satır ürün ve {toplam_kuyruk} kuyruk numarası tespit edildi. "
+                    f"Dosya: {format_bytes(os.path.getsize(file_path))} · Önizleme: {format_duration(preview_duration)}"
+                )
         except Exception as e:
             if target_tree is not None:
                 for iid in target_tree.get_children():
@@ -797,6 +805,22 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
             self._snap_cache[dosya_yolu] = sablon_snapshot(dosya_yolu)
         return self._snap_cache[dosya_yolu]
 
+    def _perf_baslat(self):
+        """Geçerli işlem için performans ölçüm oturumu başlatır."""
+        self._perf = PerformanceRun(self.v_ktd.get(), self.v_cikti.get())
+        return self._perf
+
+    def _perf_al(self):
+        """Var olan ölçüm oturumunu döndürür; yoksa güvenli şekilde oluşturur."""
+        if self._perf is None:
+            return self._perf_baslat()
+        return self._perf
+
+    def _perf_log_yaz(self, metin):
+        """Performans satırlarını log paneline yazar; panel hazır değilse sessiz geçer."""
+        if hasattr(self, "_log"):
+            self._log_yaz(metin, "info")
+
     def _s1_ileri(self):
         # [YENİ v4.1] Şablon artık opsiyonel: KTD ve çıktı zorunlu
         eksik = [e for e, v in [
@@ -816,10 +840,25 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
         # KTD değiştiğinde seri analizi cache'ini sıfırla
         self._seri_analizi_cache.clear()
         self._preview_token += 1
+        perf = self._perf_baslat()
+        perf.record_event(
+            "KTD dosyası seçildi",
+            category="dosya",
+            file_name=os.path.basename(self.v_ktd.get()),
+            file_size_bytes=os.path.getsize(self.v_ktd.get()),
+            file_size_human=format_bytes(os.path.getsize(self.v_ktd.get())),
+        )
 
         # [YENİ v4] KTD sheetlerini tara, Sayfa 2 tablosunu doldur
         try:
+            scan_started = time.perf_counter()
             self._sheet_tara_ve_doldur()
+            perf.record_event(
+                "KTD sheet tarama tamamlandı",
+                category="analiz",
+                duration_seconds=time.perf_counter() - scan_started,
+                sheet_count=len(self._sheet_satirlari),
+            )
         except Exception as e:
             messagebox.showerror("KTD Hatası", str(e))
             return
@@ -870,6 +909,17 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                 "has_empty_ktd": s.get("has_empty_ktd", False),
                 "is_yp_ydt": _is_yp_ydt,
             })
+            if self._perf is not None:
+                self._perf.record_sheet(
+                    _sn_yp,
+                    c3_text=s.get("c3_text", ""),
+                    tahmin_platform=s.get("tahmin_platform", ""),
+                    tahmin_sistem=s.get("tahmin_sistem", ""),
+                    nihai_platform=nihai_plat,
+                    nihai_sistem=nihai_sis,
+                    ktd_tip_options=list(s.get("ktd_tipleri") or []),
+                    has_empty_ktd=bool(s.get("has_empty_ktd", False)),
+                )
         self._s2_tablo_yenile()
 
     # ════════════════════════════════════════════════════
@@ -1943,12 +1993,25 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                 secili_ktd_tip_raw = s.get("v_ktd_tip", tk.StringVar(value="(Boş)")).get().strip()
                 _prof = profil_yukle(self.cfg, self.v_ktd.get(), sheet_name)
                 _sa = dict((_prof or {}).get("satir_ayarlari") or DEFAULT_SATIR_AYARLARI)
+                sheet_load_started = time.perf_counter()
                 kuyruklar, parcalar, ktd_col_map = ktd_sistem_oku(
                     self.v_ktd.get(), sheet_name,
                     kuyruk_row=_sa.get("kuyruk_satiri", 6),
                     baslik_row=_sa.get("baslik_satiri", 7),
                     data_start_row=_sa.get("ilk_veri_satiri", 8),
                     tip_row=_sa.get("ktd_tip_satiri", 4),
+                )
+                sheet_load_duration = time.perf_counter() - sheet_load_started
+                perf = self._perf_al()
+                perf.record_sheet(
+                    sheet_name,
+                    parse_duration_seconds=round(sheet_load_duration, 6),
+                    parse_duration_human=format_duration(sheet_load_duration),
+                    source_rows=len(parcalar),
+                    detected_queue_count=len(kuyruklar),
+                    detected_column_count=len(getattr(parcalar, "columns", [])),
+                    mapped_header_count=len(ktd_col_map),
+                    row_settings=dict(_sa),
                 )
                 # Filtreleme: konfig_tipi (kuyruk adından) VEYA ktd_tip (satır 3) eşleşmeli.
                 # (Boş) → ikisi de boş olan kuyruklar
@@ -3109,6 +3172,17 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
             f"{self._sistem_verileri[sn]['nihai_sistem']}/{kq['ad']}"
             for sn, kq in self._secili_kuyruklar)
         self._log_yaz(f"Kuyruklar : {klist}", "head")
+        perf = self._perf_al()
+        perf.record_selection(
+            sheet_count=len(set(sn for sn, _ in self._secili_kuyruklar)),
+            queue_count=len(self._secili_kuyruklar),
+            tip_summary=tip_ozet,
+        )
+        self._log_yaz(
+            f"Performans: kaynak dosya {os.path.basename(self.v_ktd.get())} "
+            f"({format_bytes(os.path.getsize(self.v_ktd.get()))})",
+            "info"
+        )
         self._log_yaz("─" * 54, "info")
 
         self._progress["maximum"] = max(1, len(self._secili_kuyruklar))
@@ -3208,12 +3282,14 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
             self._uretim_mesaji_gonder("durum", f"Oluşturuluyor: {dosya}")
 
             try:
+                toplam_started = time.perf_counter()
                 ref_template = gorev["ref_template"]
                 if not ref_template:
                     raise ValueError(
                         f"Referans şablon bulunamadı: {nihai_plat} / {nihai_sis} / {nihai_tip}"
                     )
 
+                seri_started = time.perf_counter()
                 try:
                     _cakismalar_g = ktd_seri_analizi(self.v_ktd.get(), gorev.get("sheet_name", ""))
                     _cakisma_map = {
@@ -3221,10 +3297,13 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                         for c in _cakismalar_g
                     }
                 except Exception:
+                    _cakismalar_g = []
                     _cakisma_map = {}
+                seri_duration = time.perf_counter() - seri_started
 
                 # YP-YDT sistemlerde _seri_cozum_uygula (çakışma düzeltme) atlanır —
                 # seri no yorumlaması zaten _veri_hazirla_yp_ydt içinde özel yapılır.
+                cozum_started = time.perf_counter()
                 _sistem_turu_gorev = gorev.get("sistem_turu", None)
                 if _sistem_turu_gorev == "YP_YDT":
                     _parcalar_gorev = gorev["parcalar"]
@@ -3233,6 +3312,9 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                         gorev["parcalar"], gorev["ktd_col_map"],
                         kq["seri_col"], kq["ad"], _cakisma_map
                     )
+                cozum_duration = time.perf_counter() - cozum_started
+
+                hazirla_started = time.perf_counter()
                 veri = _veri_hazirla_compat(
                     ref_template.get("parcalar", []),
                     _parcalar_gorev,
@@ -3242,19 +3324,56 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                     sistem_turu=_sistem_turu_gorev,
                     tartismalı_kararlar=gorev.get("tartismalı_kararlar", {}),
                 )
+                hazirla_duration = time.perf_counter() - hazirla_started
 
                 # Üst başlık: platform | kuyruk no | sistem | tip, büyük harf
                 baslik     = build_output_title(nihai_plat, ad, nihai_sis, nihai_tip)
                 ust_baslik = build_output_ust_baslik(nihai_plat, nihai_sis, nihai_tip)
+                yaz_started = time.perf_counter()
                 sayi = kkl_olustur(cikti_tam, baslik, ad, veri, ust_baslik=ust_baslik)
+                yaz_duration = time.perf_counter() - yaz_started
+                toplam_duration = time.perf_counter() - toplam_started
                 ist = uretim_istatistikleri(veri)
+
+                perf = self._perf_al()
+                perf.record_output(
+                    sheet_name=gorev.get("sheet_name", ""),
+                    queue_name=ad,
+                    platform=nihai_plat,
+                    system=nihai_sis,
+                    tip=nihai_tip,
+                    output_path=cikti_tam,
+                    source_rows=len(gorev.get("parcalar", [])),
+                    prepared_rows=len(veri),
+                    physical_rows=sayi,
+                    stats=dict(ist),
+                    serial_analysis_duration_seconds=round(seri_duration, 6),
+                    conflict_resolution_duration_seconds=round(cozum_duration, 6),
+                    data_prepare_duration_seconds=round(hazirla_duration, 6),
+                    workbook_write_duration_seconds=round(yaz_duration, 6),
+                    total_duration_seconds=round(toplam_duration, 6),
+                    total_duration_human=format_duration(toplam_duration),
+                    detected_conflict_count=len(_cakismalar_g),
+                )
                 self._uretim_mesaji_gonder("log", ("ok", f"✔  {dosya}  ({sayi} fiziksel satır)"))
                 self._uretim_mesaji_gonder(
                     "log",
                     ("info", f"    Seri dolu: {ist['seri_dolu']}/{ist['toplam']}  |  Rev dolu: {ist['rev_dolu']}/{ist['toplam']}  |  Ünite Yapısal Altı: {ist['unite_alti']}  |  Eşleşme zayıf/boş: {ist['eslesmeyen']}")
                 )
+                self._uretim_mesaji_gonder(
+                    "log",
+                    ("info", f"    Performans: hazırlama {format_duration(hazirla_duration)}  |  Excel yazma {format_duration(yaz_duration)}  |  toplam {format_duration(toplam_duration)}  |  çıktı {format_bytes(os.path.getsize(cikti_tam))}")
+                )
                 basari += 1
             except Exception as e:
+                self._perf_al().record_event(
+                    "KKL üretim hatası",
+                    category="hata",
+                    sheet_name=gorev.get("sheet_name", ""),
+                    queue_name=ad,
+                    output_file=dosya,
+                    error=str(e),
+                )
                 self._uretim_mesaji_gonder("log", ("err", f"✘  {dosya}  →  {e}"))
 
             self._uretim_mesaji_gonder("progress", i + 1)
@@ -3317,6 +3436,15 @@ class KKLApp(TkinterDnD.Tk if TkinterDnD else tk.Tk):
                     self._uretim_devam_event.set()   # event'i sıfırla (olası pause temizle)
                     self._log_yaz("─" * 54, "info")
                     self._log_yaz(f"Tamamlandı: {veri['basari']}/{veri['toplam']} dosya.", "ok")
+                    perf_report_path = ""
+                    if self._perf is not None:
+                        try:
+                            for line in self._perf.summary_lines():
+                                self._log_yaz(line, "info")
+                            perf_report_path = self._perf.save_json(veri["klasor"])
+                            self._log_yaz(f"Performans raporu: {perf_report_path}", "ok")
+                        except Exception as pe:
+                            self._log_yaz(f"Performans raporu yazılamadı: {pe}", "err")
                     self._log_yaz(f"Klasör: {veri['klasor']}", "info")
                     self._s4_baslik.config(text="✅  Tamamlandı")
                     self._durum_lbl.config(text=f"{veri['basari']}/{veri['toplam']} dosya oluşturuldu.", fg=S.SUB)

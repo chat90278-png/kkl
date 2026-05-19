@@ -41,6 +41,7 @@ echo [5/5] EXE olusturuluyor...
 python -m PyInstaller ^
   --noconfirm ^
   --windowed ^
+  --onefile ^
   --name "KKL_Uretici" ^
   --icon "app_icon.ico" ^
   --add-data "logo.png;." ^
@@ -52,7 +53,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo BASARILI: Uygulama dist\KKL_Uretici klasorune olusturuldu.
-echo Calistirilabilir dosya: dist\KKL_Uretici\KKL_Uretici.exe
+echo BASARILI: Tek dosya EXE olusturuldu.
+echo Calistirilabilir dosya: dist\KKL_Uretici.exe
 
 exit /b 0
